@@ -13,6 +13,7 @@ from flask_cors import CORS
 from dotenv import load_dotenv
 from openai import OpenAI
 
+import httpx
 import firebase_admin
 from firebase_admin import auth as fb_auth, credentials, firestore
 
@@ -1237,6 +1238,162 @@ def admin_grant_plan():
     log.info(f"Admin asignó {months} meses a {user.uid} (hasta {until})")
     return jsonify({"success": True, "until": until, "message": f"Plan activo hasta {until}"})
 
+@app.route('/admin/users', methods=['GET', 'OPTIONS'])
+@require_admin
+def admin_list_users():
+    """Lista todas las cuentas con su estado: active | disabled | expired | no_plan."""
+    from datetime import date, datetime, timezone
+    today = date.today().isoformat()
+    try:
+        users = list(fb_auth.list_users().iterate_all())
+        db = get_db()
+        refs = [db.collection("users").document(u.uid) for u in users]
+        docs = {d.id: (d.to_dict() or {}) for d in db.get_all(refs)} if refs else {}
+    except Exception as e:
+        log.exception("Error listando usuarios: %s", e)
+        return jsonify({"success": False, "message": "No se pudo cargar la lista de usuarios"}), 500
+    out = []
+    for u in users:
+        data = docs.get(u.uid, {})
+        until = (data.get("subscription") or {}).get("until")
+        meta = u.user_metadata
+        created = datetime.fromtimestamp((meta.creation_timestamp or 0) / 1000, tz=timezone.utc).date().isoformat()
+        last = meta.last_sign_in_timestamp
+        if u.disabled:
+            status = "disabled"
+        elif until:
+            status = "expired" if str(until) < today else "active"
+        elif data.get("createdBy") == "admin" or created < LEGACY_CUTOFF:
+            status = "active"
+        else:
+            status = "no_plan"
+        out.append({
+            "email": u.email or "", "status": status, "until": str(until) if until else None,
+            "plan": (data.get("subscription") or {}).get("plan"), "created": created,
+            "lastLogin": datetime.fromtimestamp(last / 1000, tz=timezone.utc).isoformat() if last else None,
+            "admin": (u.email or "").lower() in ADMIN_EMAILS,
+        })
+    order = {"active": 0, "no_plan": 1, "expired": 2, "disabled": 3}
+    out.sort(key=lambda x: (order[x["status"]], x["email"]))
+    return jsonify({"success": True, "users": out})
+
+# ---------- Estado y costos de OpenAI ----------
+# OPENAI_ADMIN_KEY (sk-admin-...) es opcional: sin ella no se pueden consultar costos (API de organización).
+OPENAI_ADMIN_KEY = os.getenv("OPENAI_ADMIN_KEY", "").strip()
+_oa_cache = {}
+
+def _cached(key, ttl, fn):
+    hit = _oa_cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    value = fn()
+    _oa_cache[key] = (time.time(), value)
+    return value
+
+def _openai_status():
+    """Petición mínima (1 token) para saber si la clave funciona y tiene saldo."""
+    if not client:
+        return {"state": "no_key", "message": "No hay OPENAI_API_KEY configurada"}
+    t0 = time.time()
+    try:
+        client.chat.completions.create(model=OPENAI_MODEL, max_tokens=1,
+                                       messages=[{"role": "user", "content": "ok"}])
+        return {"state": "ok", "message": "OpenAI responde y tiene saldo", "latencyMs": int((time.time() - t0) * 1000)}
+    except Exception as e:
+        text = str(e)
+        code = getattr(e, "code", None) or ""
+        status = getattr(e, "status_code", None)
+        if code == "insufficient_quota" or "insufficient_quota" in text:
+            return {"state": "no_credit", "message": "Sin saldo: hay que agregar créditos en OpenAI"}
+        if status == 401:
+            return {"state": "invalid_key", "message": "La clave de OpenAI no es válida o fue revocada"}
+        if status == 429:
+            return {"state": "rate_limited", "message": "OpenAI está limitando las peticiones (límite de velocidad)"}
+        log.warning("Estado OpenAI: %s", text[:300])
+        return {"state": "error", "message": "No se pudo contactar a OpenAI"}
+
+def _usd_cop():
+    try:
+        r = httpx.get("https://open.er-api.com/v6/latest/USD", timeout=8)
+        rate = r.json().get("rates", {}).get("COP")
+        if rate:
+            return {"rate": float(rate), "source": "open.er-api.com"}
+    except Exception as e:
+        log.warning("Tasa USD/COP: %s", e)
+    fallback = os.getenv("USD_COP_RATE")
+    return {"rate": float(fallback), "source": "USD_COP_RATE"} if fallback else {"rate": None, "source": None}
+
+def _openai_costs():
+    """Costos diarios de los últimos 31 días (requiere OPENAI_ADMIN_KEY)."""
+    if not OPENAI_ADMIN_KEY:
+        return {"available": False, "reason": "no_admin_key"}
+    from datetime import datetime, timezone, timedelta
+    start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=30)
+    params = {"start_time": int(start.timestamp()), "bucket_width": "1d", "limit": 31}
+    days, page = {}, None
+    try:
+        for _ in range(5):
+            if page:
+                params["page"] = page
+            r = httpx.get("https://api.openai.com/v1/organization/costs", params=params, timeout=15,
+                          headers={"Authorization": f"Bearer {OPENAI_ADMIN_KEY}"})
+            if r.status_code in (401, 403):
+                return {"available": False, "reason": "admin_key_invalid"}
+            r.raise_for_status()
+            body = r.json()
+            for b in body.get("data", []):
+                day = datetime.fromtimestamp(b["start_time"], tz=timezone.utc).date().isoformat()
+                days[day] = days.get(day, 0.0) + sum(float((x.get("amount") or {}).get("value") or 0) for x in b.get("results", []))
+            if not body.get("has_more"):
+                break
+            page = body.get("next_page")
+    except Exception as e:
+        log.warning("Costos OpenAI: %s", e)
+        return {"available": False, "reason": "error"}
+    today = datetime.now(timezone.utc).date()
+    month = today.isoformat()[:7]
+    series = [{"date": d, "usd": round(v, 4)} for d, v in sorted(days.items())]
+    return {"available": True, "daily": series,
+            "todayUsd": round(days.get(today.isoformat(), 0.0), 4),
+            "monthUsd": round(sum(v for d, v in days.items() if d.startswith(month)), 4),
+            "last30Usd": round(sum(days.values()), 4)}
+
+def _spent_since(daily, since):
+    return round(sum(x["usd"] for x in daily if x["date"] >= since), 4)
+
+@app.route('/admin/openai', methods=['GET', 'OPTIONS'])
+@require_admin
+def admin_openai():
+    refresh = request.args.get("refresh") == "1"
+    if refresh:
+        _oa_cache.pop("status", None); _oa_cache.pop("costs", None)
+    status = _cached("status", 300, _openai_status)
+    costs = _cached("costs", 600, _openai_costs)
+    fx = _cached("fx", 6 * 3600, _usd_cop)
+    credit = (get_db().collection("config").document("openai").get().to_dict() or {}).get("credit")
+    if credit and costs.get("available"):
+        spent = _spent_since(costs["daily"], credit["since"])
+        credit = {**credit, "spentUsd": spent, "remainingUsd": round(float(credit["amountUsd"]) - spent, 2)}
+    return jsonify({"success": True, "provider": AI_PROVIDER, "model": OPENAI_MODEL,
+                    "status": status, "costs": costs, "fx": fx, "credit": credit})
+
+@app.route('/admin/openai/credit', methods=['POST', 'OPTIONS'])
+@require_admin
+def admin_openai_credit():
+    """Registra el saldo cargado en OpenAI (la API no expone el saldo); el restante se estima con los costos."""
+    from datetime import date
+    data = request.get_json(silent=True) or {}
+    try:
+        amount = round(float(data.get("amountUsd")), 2)
+    except (TypeError, ValueError):
+        amount = -1
+    since = str(data.get("since") or date.today().isoformat())[:10]
+    if amount <= 0 or not re.match(r"^\d{4}-\d{2}-\d{2}$", since):
+        return jsonify({"success": False, "message": "Indica un monto en dólares y una fecha válida"}), 400
+    get_db().collection("config").document("openai").set(
+        {"credit": {"amountUsd": amount, "since": since, "by": g.user.get("email")}}, merge=True)
+    return jsonify({"success": True, "message": "Saldo registrado"})
+
 @app.route('/admin/set_active', methods=['POST', 'OPTIONS'])
 @require_admin
 def admin_set_active():
@@ -1247,6 +1404,8 @@ def admin_set_active():
         user = fb_auth.get_user_by_email(email)
     except fb_auth.UserNotFoundError:
         return jsonify({"success": False, "message": "Usuario no encontrado"}), 404
+    if not active and email in ADMIN_EMAILS:
+        return jsonify({"success": False, "message": "No puedes deshabilitar una cuenta de administrador"}), 400
     _set_active(user.uid, active)
     return jsonify({"success": True, "message": "Usuario habilitado" if active else "Usuario deshabilitado"})
 
