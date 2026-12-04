@@ -6,4 +6,6 @@ COPY . .
 ENV FLASK_ENV=production
 ENV PORT=8080
 EXPOSE 8080
-CMD ["gunicorn", "--bind", "0.0.0.0:8080", "app:app"]
+# 1 proceso con 8 hilos (las peticiones esperan a la IA, no usan CPU) y 180 s de límite:
+# con la configuración por defecto (1 petición a la vez, 30 s) los estudiantes veían "no pudimos conectar".
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--worker-class", "gthread", "--workers", "1", "--threads", "8", "--timeout", "180", "--graceful-timeout", "30", "--keep-alive", "5", "app:app"]
