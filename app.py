@@ -16,6 +16,13 @@ from openai import OpenAI
 import httpx
 import firebase_admin
 from firebase_admin import auth as fb_auth, credentials, firestore
+try:
+    from google.cloud.firestore_v1.base_query import FieldFilter
+except ImportError:  # versiones antiguas de google-cloud-firestore
+    FieldFilter = None
+
+def _where(col, field, op, value):
+    return col.where(filter=FieldFilter(field, op, value)) if FieldFilter else col.where(field, op, value)
 
 # --- Ambiente ---
 # APP_ENV=development -> carga server/.env.development (local, con la clave de OpenAI de pruebas)
@@ -1252,6 +1259,7 @@ def admin_list_users():
     except Exception as e:
         log.exception("Error listando usuarios: %s", e)
         return jsonify({"success": False, "message": "No se pudo cargar la lista de usuarios"}), 500
+    paid = _paid_orders_by_uid()
     out = []
     for u in users:
         data = docs.get(u.uid, {})
@@ -1267,15 +1275,98 @@ def admin_list_users():
             status = "active"
         else:
             status = "no_plan"
+        prog = data.get("progress") or {}
+        pays = paid.get(u.uid, [])
         out.append({
             "email": u.email or "", "status": status, "until": str(until) if until else None,
             "plan": (data.get("subscription") or {}).get("plan"), "created": created,
             "lastLogin": datetime.fromtimestamp(last / 1000, tz=timezone.utc).isoformat() if last else None,
             "admin": (u.email or "").lower() in ADMIN_EMAILS,
+            "origin": _account_origin(data, created, pays),
+            "payments": len(pays), "paidTotal": sum(int(o.get("amount") or 0) for o in pays),
+            "xp": int(prog.get("xp") or 0), "activities": sum(int(v or 0) for v in (prog.get("activity") or {}).values()),
+            "lastActivity": _last_activity(prog),
         })
     order = {"active": 0, "no_plan": 1, "expired": 2, "disabled": 3}
     out.sort(key=lambda x: (order[x["status"]], x["email"]))
     return jsonify({"success": True, "users": out})
+
+def _paid_orders_by_uid():
+    """Órdenes pagadas en Mercado Pago agrupadas por uid."""
+    out = {}
+    try:
+        for d in _where(get_db().collection("orders"), "status", "==", "paid").stream():
+            o = d.to_dict() or {}
+            if o.get("uid"):
+                out.setdefault(o["uid"], []).append(o)
+    except Exception as e:
+        log.warning(f"No se pudieron leer las órdenes pagadas: {e}")
+    return out
+
+def _account_origin(data, created, pays):
+    """Cómo obtuvo acceso la cuenta: mercadopago | admin | admin+mercadopago | legacy | self (registro sin plan)."""
+    sub = data.get("subscription") or {}
+    by_admin = data.get("createdBy") == "admin" or sub.get("provider") == "admin"
+    by_mp = bool(pays) or sub.get("provider") == "mercadopago"
+    if by_admin and by_mp:
+        return "admin+mercadopago"
+    if by_mp:
+        return "mercadopago"
+    if by_admin:
+        return "admin"
+    return "legacy" if created < LEGACY_CUTOFF else "self"
+
+def _last_activity(prog):
+    log_ = prog.get("log") or []
+    if log_ and isinstance(log_[-1], dict) and log_[-1].get("t"):
+        return log_[-1]["t"]
+    return prog.get("lastActiveDate")
+
+def _ts(v):
+    try:
+        return v.isoformat() if v else None
+    except Exception:
+        return str(v)
+
+@app.route('/admin/user_detail', methods=['GET', 'OPTIONS'])
+@require_admin
+def admin_user_detail():
+    """Detalle de una cuenta: origen, pagos de Mercado Pago, actividad por módulo e historial reciente."""
+    from datetime import datetime, timezone
+    email = str(request.args.get("email", "")).strip().lower()
+    if not EMAIL_RE.match(email):
+        return jsonify({"success": False, "message": "Correo no válido"}), 400
+    try:
+        u = fb_auth.get_user_by_email(email)
+    except fb_auth.UserNotFoundError:
+        return jsonify({"success": False, "message": "Usuario no encontrado"}), 404
+    db = get_db()
+    data = db.collection("users").document(u.uid).get().to_dict() or {}
+    prog = data.get("progress") or {}
+    created = datetime.fromtimestamp((u.user_metadata.creation_timestamp or 0) / 1000, tz=timezone.utc).date().isoformat()
+    orders = []
+    try:
+        for d in _where(db.collection("orders"), "email", "==", email).stream():
+            o = d.to_dict() or {}
+            orders.append({"plan": o.get("plan"), "amount": o.get("amount"), "status": o.get("status"),
+                           "createdAt": _ts(o.get("createdAt")), "paidAt": _ts(o.get("paidAt")), "paymentId": o.get("paymentId")})
+    except Exception as e:
+        log.warning(f"No se pudieron leer las órdenes de {email}: {e}")
+    orders.sort(key=lambda o: o.get("createdAt") or "", reverse=True)
+    pays = [o for o in orders if o["status"] == "paid"]
+    sub = data.get("subscription") or {}
+    return jsonify({"success": True, "user": {
+        "email": email, "name": data.get("displayName") or u.display_name or "", "created": created,
+        "origin": _account_origin(data, created, pays), "createdBy": data.get("createdBy"),
+        "subscription": {"plan": sub.get("plan"), "until": sub.get("until"), "provider": sub.get("provider"), "grantedBy": sub.get("grantedBy")},
+        "level": data.get("level"),
+        "progress": {"xp": prog.get("xp", 0), "streak": prog.get("streak", 0), "bestStreak": prog.get("bestStreak", 0),
+                     "lastActiveDate": prog.get("lastActiveDate"), "activity": prog.get("activity") or {},
+                     "dailyXp": prog.get("dailyXp") or {}, "lessonsCompleted": len((prog.get("lessons") or {}).get("completed") or [])},
+        "log": list(reversed((prog.get("log") or [])[-100:])),
+        "tutorClasses": len(((data.get("tutor") or {}).get("history")) or []),
+        "orders": orders,
+    }})
 
 # ---------- Estado y costos de OpenAI ----------
 # OPENAI_ADMIN_KEY (sk-admin-...) es opcional: sin ella no se pueden consultar costos (API de organización).
