@@ -946,7 +946,67 @@ PLANS = {
     "1m": {"title": "SpeakNest AI - Plan 1 Mes", "price": 25000, "months": 1},
     "6m": {"title": "SpeakNest AI - Plan 6 Meses", "price": 120000, "months": 6},
     "12m": {"title": "SpeakNest AI - Plan 1 Año", "price": 210000, "months": 12},
+    # Beca VIP: solo con invitación (página /beca?i=CÓDIGO) o para cuentas ya becadas; no aparece en /planes
+    "vip": {"title": "SpeakNest - Beca VIP de inglés, 1 Mes", "price": 15000, "months": 1},
 }
+
+# ---------- Invitaciones VIP (bonos de beca) ----------
+# Cada invitación es de UN solo uso y no vence por tiempo. Al iniciar el pago queda reservada para ese correo;
+# al aprobarse el pago se "quema" y la cuenta queda becada: desde entonces puede pagar el plan "vip" siempre.
+# Las crean los administradores (/admin/vip_invites) o el agente de llamadas (/vip_invites/agent con VIP_AGENT_KEY).
+VIP_AGENT_KEY = os.getenv("VIP_AGENT_KEY", "")
+INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # sin 0/O ni 1/I/L
+INVITE_RE = re.compile(r"^[A-Z2-9]{8}$")
+
+
+def _invite_url(token):
+    return f"{PUBLIC_APP_URL}/beca?i={token}"
+
+
+def _new_invite(created_by, note=""):
+    import secrets
+    db = get_db()
+    for _ in range(5):
+        token = "".join(secrets.choice(INVITE_ALPHABET) for _ in range(8))
+        ref = db.collection("vip_invites").document(token)
+        if not ref.get().exists:
+            break
+    ref.set({"token": token, "status": "available", "note": re.sub(r"\s+", " ", str(note or "")).strip()[:120],
+             "createdBy": created_by, "createdAt": firestore.SERVER_TIMESTAMP})
+    log.info(f"Invitación VIP {token} creada por {created_by}")
+    return token
+
+
+def _is_becado(email):
+    try:
+        user = fb_auth.get_user_by_email(email)
+    except fb_auth.UserNotFoundError:
+        return False
+    data = get_db().collection("users").document(user.uid).get().to_dict() or {}
+    return bool((data.get("beca") or {}).get("active"))
+
+
+def _claim_invite(token, email):
+    """Reserva la invitación para este correo. Devuelve "ok" | "invalid" | "used" | "taken"."""
+    db = get_db()
+    ref = db.collection("vip_invites").document(token)
+
+    @firestore.transactional
+    def claim(tx):
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            return "invalid"
+        d = snap.to_dict()
+        status = d.get("status")
+        if status == "used":
+            return "used"
+        if status not in ("available", "claimed"):
+            return "invalid"
+        if status == "claimed" and d.get("email") != email:
+            return "taken"
+        tx.update(ref, {"status": "claimed", "email": email, "claimedAt": firestore.SERVER_TIMESTAMP})
+        return "ok"
+    return claim(db.transaction())
 
 _ip_hits = defaultdict(deque)
 
@@ -1022,14 +1082,25 @@ def provision_order(order_ref, payment):
         new_user = True
 
     user_doc = db.collection("users").document(user.uid)
-    current = ((user_doc.get().to_dict() or {}).get("subscription") or {})
+    user_data = user_doc.get().to_dict() or {}
+    current = user_data.get("subscription") or {}
     start = date.today()
     if current.get("until") and str(current["until"]) >= start.isoformat():
         start = date.fromisoformat(str(current["until"]))  # renovación anticipada: se suma al tiempo restante
     until = add_months(start, plan["months"]).isoformat()
     sub = {"plan": order["plan"], "until": until, "lastPaymentId": str(payment.get("id")), "provider": "mercadopago",
            "updatedAt": firestore.SERVER_TIMESTAMP}
-    user_doc.set({"uid": user.uid, "email": email, "subscription": sub,
+    extra = {}
+    if order["plan"] == "vip":
+        # Beca VIP: la cuenta queda becada (puede pagar 15.000 siempre) y la invitación se quema
+        beca = user_data.get("beca") or {}
+        extra["beca"] = {"active": True, "since": beca.get("since") or date.today().isoformat(),
+                         "invite": beca.get("invite") or order.get("invite")}
+        if order.get("invite"):
+            db.collection("vip_invites").document(order["invite"]).set(
+                {"status": "used", "email": email, "uid": user.uid, "orderRef": order_ref,
+                 "usedAt": firestore.SERVER_TIMESTAMP}, merge=True)
+    user_doc.set({"uid": user.uid, "email": email, "subscription": sub, **extra,
                   **({"displayName": order["name"]} if new_user and order.get("name") else {})}, merge=True)
     _sub_cache.pop(user.uid, None)
     if new_user:
@@ -1060,9 +1131,28 @@ def payments_checkout():
     import uuid
     plan = PLANS[plan_id]
     ref = uuid.uuid4().hex
+    invite = None
+    if plan_id == "vip":
+        # Solo por invitación; una cuenta ya becada renueva sin invitación (y no gasta la que traiga)
+        try:
+            becado = _is_becado(email)
+        except Exception as e:
+            log.exception(f"Error verificando beca de {email}: {e}")
+            return jsonify({"success": False, "message": "No pudimos verificar tu beca. Intenta de nuevo en unos minutos."}), 502
+        if not becado:
+            invite = str(data.get("invite", "")).strip().upper()
+            if not INVITE_RE.match(invite):
+                return jsonify({"success": False, "message": "La beca VIP es solo por invitación."}), 403
+            claim = _claim_invite(invite, email)
+            if claim != "ok":
+                msg = {"used": "Esta invitación ya fue usada.",
+                       "taken": "Esta invitación ya está reservada para otro correo. Es de uso único para 1 persona."
+                       }.get(claim, "Esta invitación no es válida.")
+                return jsonify({"success": False, "message": msg}), 403
     try:
         get_db().collection("orders").document(ref).set({
             "ref": ref, "plan": plan_id, "email": email, "name": name, "amount": plan["price"],
+            **({"invite": invite} if invite else {}),
             "status": "pending", "createdAt": firestore.SERVER_TIMESTAMP})
         pref = {
             "items": [{"id": plan_id, "title": plan["title"], "quantity": 1, "unit_price": plan["price"], "currency_id": "COP"}],
@@ -1152,6 +1242,76 @@ def payments_webhook():
         log.exception(f"Error procesando webhook {data_id}: {e}")
         return "", 500  # Mercado Pago reintenta
     return "", 200
+
+
+@app.route('/vip/invite', methods=['GET'])
+def vip_invite_status():
+    """Página /beca: ¿la invitación sirve? (no revela el correo de quien la reservó)."""
+    if _ip_limited(limit=40):
+        return jsonify({"success": False, "status": "limited"}), 429
+    token = str(request.args.get("i", "")).strip().upper()
+    if not INVITE_RE.match(token):
+        return jsonify({"success": True, "status": "invalid"})
+    snap = get_db().collection("vip_invites").document(token).get()
+    status = (snap.to_dict() or {}).get("status") if snap.exists else "invalid"
+    return jsonify({"success": True, "status": status if status in ("available", "claimed", "used") else "invalid"})
+
+
+@app.route('/vip/status', methods=['GET', 'OPTIONS'])
+def vip_status():
+    """¿La cuenta con sesión iniciada es becada? (no exige plan vigente: un becado vencido debe poder renovar)."""
+    if request.method == "OPTIONS":
+        return "", 204
+    claims = _verify_token()
+    if not claims:
+        return jsonify({"success": False}), 401
+    data = get_db().collection("users").document(claims["uid"]).get().to_dict() or {}
+    return jsonify({"success": True, "becado": bool((data.get("beca") or {}).get("active"))})
+
+
+@app.route('/vip_invites/agent', methods=['POST'])
+def vip_invite_agent():
+    """El agente de llamadas pide una invitación nueva para el SMS (clave compartida VIP_AGENT_KEY)."""
+    import hmac
+    key = request.headers.get("X-Agent-Key", "")
+    if not VIP_AGENT_KEY or not hmac.compare_digest(key, VIP_AGENT_KEY):
+        return jsonify({"success": False, "message": "No autorizado"}), 403
+    data = request.get_json(silent=True) or {}
+    token = _new_invite("agente", data.get("note", ""))
+    return jsonify({"success": True, "token": token, "url": _invite_url(token)})
+
+
+@app.route('/admin/vip_invites', methods=['GET', 'POST', 'OPTIONS'])
+@require_admin
+def admin_vip_invites():
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        token = _new_invite(g.user.get("email"), data.get("note", ""))
+        return jsonify({"success": True, "token": token, "url": _invite_url(token)})
+    docs = get_db().collection("vip_invites").order_by("createdAt", direction=firestore.Query.DESCENDING).limit(300).stream()
+    out = []
+    for d in docs:
+        x = d.to_dict()
+        out.append({"token": d.id, "url": _invite_url(d.id), "status": x.get("status"), "note": x.get("note", ""),
+                    "email": x.get("email", ""), "createdBy": x.get("createdBy", ""),
+                    **{k: x[k].isoformat() for k in ("createdAt", "claimedAt", "usedAt") if hasattr(x.get(k), "isoformat")}})
+    return jsonify({"success": True, "invites": out})
+
+
+@app.route('/admin/vip_invites/release', methods=['POST', 'OPTIONS'])
+@require_admin
+def admin_vip_invite_release():
+    """Libera una invitación reservada que no se pagó (p. ej. el cliente escribió mal su correo)."""
+    token = str((request.get_json(silent=True) or {}).get("token", "")).strip().upper()
+    ref = get_db().collection("vip_invites").document(token)
+    snap = ref.get() if INVITE_RE.match(token) else None
+    if not snap or not snap.exists:
+        return jsonify({"success": False, "message": "Invitación no encontrada"}), 404
+    if snap.to_dict().get("status") != "claimed":
+        return jsonify({"success": False, "message": "Solo se puede liberar una invitación reservada y sin pagar"}), 409
+    ref.update({"status": "available", "email": firestore.DELETE_FIELD, "claimedAt": firestore.DELETE_FIELD})
+    log.info(f"Invitación VIP {token} liberada por {g.user.get('email')}")
+    return jsonify({"success": True})
 
 
 @app.route('/health')
